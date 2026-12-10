@@ -1035,6 +1035,96 @@ def scan_release(
         scan_github_release_sboms(secobserve_api_token, upload_sbom=upload_sbom)
 
 
+# CPE vendor and product of the products whose CVEs are often published without a
+# package, keyed by product image name.
+#
+# Many CVEs of these products are published with a CPE of the product as a whole,
+# such as "apache:nifi", and without any Maven or PyPI package, so neither Trivy
+# nor Grype match them against the SBOM:
+#
+# - The SBOMs of the Java product images only list the jars a product consists
+#   of, with CPEs that Syft derives from the jar names, such as
+#   "apache:nifi-framework-core".
+# - The Python products are listed as PyPI packages, such as "apache-airflow", but
+#   only the CVEs that are mapped to that package are matched.
+#
+# A component for the product itself is therefore added to the SBOM before
+# scanning, see _add_product_component. CVEs that are also mapped to a package are
+# then reported twice, once for the package and once for the product component.
+# This is accepted, reporting a CVE twice is better than missing it.
+#
+# Only Grype reports these CVEs, Trivy does not match CPEs. Grype's CPE matching is
+# disabled for Java, Python and Go packages by default, so the component uses a
+# generic purl, which Grype matches by CPE.
+#
+# The pairs are the ones the NVD uses for the products. Apache Omid has no CVEs
+# yet, "apache:omid" follows the naming the Apache CNA uses for all its projects.
+#
+# The CVEs of OPA are all mapped to its Go module so far, OPA is only listed to
+# also catch future ones that are not.
+_PRODUCT_CPES = {
+    "airflow": [("apache", "airflow")],
+    "druid": [("apache", "druid")],
+    "hadoop": [("apache", "hadoop")],
+    "hbase": [("apache", "hbase")],
+    "hive": [("apache", "hive")],
+    "kafka": [("apache", "kafka")],
+    "nifi": [("apache", "nifi")],
+    "omid": [("apache", "omid")],
+    "opa": [("openpolicyagent", "open_policy_agent")],
+    # CVEs of OpenSearch were published under both vendors.
+    "opensearch": [("amazon", "opensearch"), ("linuxfoundation", "opensearch")],
+    "spark-k8s": [("apache", "spark")],
+    "superset": [("apache", "superset")],
+    "trino": [("trino", "trino")],
+    "zookeeper": [("apache", "zookeeper")],
+}
+
+# Product image tags are "<product version>-stackable<release>[-<arch>]".
+_PRODUCT_VERSION_RE = re.compile(r"^(.+?)-stackable")
+
+
+def _add_product_component(sbom: dict, product_name: str, branch_name: str) -> None:
+    """Add a component for the product itself to the SBOM of a product image.
+
+    See _PRODUCT_CPES for why this is needed. The component carries the upstream
+    product version, so patches Stackable backported are not taken into account
+    and CVEs fixed by them still have to be assessed in SecObserve.
+    """
+    cpes = _PRODUCT_CPES.get(product_name)
+    if cpes is None:
+        return
+
+    match = _PRODUCT_VERSION_RE.match(branch_name)
+    if match is None:
+        print(
+            f"WARNING: Can't determine the {product_name} version from {branch_name}, "
+            "not adding a product component"
+        )
+        return
+    version = match.group(1)
+
+    cpe23s = [
+        f"cpe:2.3:a:{vendor}:{product}:{version}:*:*:*:*:*:*:*"
+        for vendor, product in cpes
+    ]
+    vendor, product = cpes[0]
+    print(f"Adding product component {vendor}:{product}@{version}")
+    sbom.setdefault("components", []).append(
+        {
+            "type": "application",
+            "bom-ref": f"stack-scanner-product-{product_name}",
+            "name": product,
+            "version": version,
+            "purl": f"pkg:generic/{vendor}/{product}@{urllib.parse.quote(version)}",
+            "cpe": cpe23s[0],
+            # Syft, which Grype uses to read the SBOM, takes additional CPEs from
+            # these properties.
+            "properties": [{"name": "syft:cpe23", "value": cpe} for cpe in cpe23s[1:]],
+        }
+    )
+
+
 def scan_image(
     secobserve_api_token: str,
     image: str,
@@ -1071,6 +1161,8 @@ def scan_image(
                 and component.get("name") == "rhel"
             ):
                 component["name"] = "redhat"
+
+        _add_product_component(sbom, product_name, branch_name)
 
         with open("/tmp/stackable/bom.json", "w") as f:
             json.dump(sbom, f)
