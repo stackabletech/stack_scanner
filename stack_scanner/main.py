@@ -680,7 +680,10 @@ _GRYPE_REPORT = "grype.json"
 
 
 def _combined_scan_script(
-    env: dict, mode: str, upload_sbom: Optional[bool] = False
+    env: dict,
+    mode: str,
+    upload_sbom: Optional[bool] = False,
+    upload_advisories: bool = False,
 ) -> str:
     """Return a shell script that scans with Trivy and Grype, then uploads results.
 
@@ -718,12 +721,22 @@ def _combined_scan_script(
             f"if [ -f {_GRYPE_REPORT} ]; then SO_FILE_NAME={_GRYPE_REPORT} SO_PARSER_NAME=CycloneDX "
             'file_upload_observations.sh; else echo "WARNING: no Grype report to upload"; fi\n'
         )
+        if upload_advisories:
+            # Written by _write_github_advisory_report before the container starts.
+            script += (
+                f"cp /tmp/{_GITHUB_ADVISORY_REPORT} {_GITHUB_ADVISORY_REPORT} && "
+                f"SO_FILE_NAME={_GITHUB_ADVISORY_REPORT} SO_PARSER_NAME=CycloneDX "
+                "file_upload_observations.sh\n"
+            )
 
     return script
 
 
 def _run_combined_scan(
-    env: dict, mode: str, upload_sbom: Optional[bool] = False
+    env: dict,
+    mode: str,
+    upload_sbom: Optional[bool] = False,
+    upload_advisories: bool = False,
 ) -> None:
     """Run Trivy and Grype in a single container for one target, then upload."""
     cmd = [
@@ -739,7 +752,7 @@ def _run_combined_scan(
     for key, value in env.items():
         cmd.extend(["-e", f"{key}={value}"])
     cmd.append(SECOBSERVE_SCANNER_IMAGE)
-    cmd.extend(["-c", _combined_scan_script(env, mode, upload_sbom)])
+    cmd.extend(["-c", _combined_scan_script(env, mode, upload_sbom, upload_advisories)])
 
     print(f"docker run (combined trivy+grype, {mode} mode) TARGET={env.get('TARGET')}")
     subprocess.run(cmd)
@@ -1125,6 +1138,391 @@ def _add_product_component(sbom: dict, product_name: str, branch_name: str) -> N
     )
 
 
+# GitHub repositories whose security advisories are checked, keyed by the purl
+# (without version and qualifiers) of the SBOM component they apply to.
+#
+# Some projects publish advisories only on their GitHub repository, without a
+# package of a package registry, because the project is not published to one. Such
+# advisories never reach GitHub's global advisory database, and the NVD often does
+# not assign a CPE to them, so neither Trivy nor Grype report them. OpenSearch
+# Dashboards and its plugins are the main example, see
+# _write_github_advisory_report.
+_GITHUB_ADVISORY_REPOSITORIES = {
+    "pkg:golang/github.com/open-policy-agent/opa": "open-policy-agent/opa",
+    "pkg:maven/io.trino/trino-server": "trinodb/trino",
+    "pkg:maven/org.opensearch/opensearch": "opensearch-project/OpenSearch",
+    "pkg:npm/opensearch-dashboards": "opensearch-project/OpenSearch-Dashboards",
+    # The plugins bundled with OpenSearch Dashboards. Each one publishes its
+    # advisories on its own repository, and its package name differs from the
+    # repository name.
+    "pkg:npm/anomaly-detection-dashboards": "opensearch-project/anomaly-detection-dashboards-plugin",
+    "pkg:npm/assistant-dashboards": "opensearch-project/dashboards-assistant",
+    "pkg:npm/customImportMap": "opensearch-project/dashboards-maps",
+    "pkg:npm/dashboards-flow-framework": "opensearch-project/dashboards-flow-framework",
+    "pkg:npm/ml-commons-dashboards": "opensearch-project/ml-commons-dashboards",
+    "pkg:npm/notifications-dashboards": "opensearch-project/dashboards-notifications",
+    "pkg:npm/observability-dashboards": "opensearch-project/dashboards-observability",
+    "pkg:npm/opensearch-alerting-dashboards": "opensearch-project/alerting-dashboards-plugin",
+    "pkg:npm/opensearch_index_management_dashboards": "opensearch-project/index-management-dashboards-plugin",
+    "pkg:npm/opensearch_query_insights_dashboards": "opensearch-project/query-insights-dashboards",
+    "pkg:npm/opensearch-query-workbench": "opensearch-project/dashboards-query-workbench",
+    "pkg:npm/opensearch_security_analytics_dashboards": "opensearch-project/security-analytics-dashboards-plugin",
+    "pkg:npm/opensearch-security-dashboards": "opensearch-project/security-dashboards-plugin",
+    "pkg:npm/reports-dashboards": "opensearch-project/dashboards-reporting",
+    "pkg:npm/searchRelevanceDashboards": "opensearch-project/dashboards-search-relevance",
+}
+
+# The package.json files of the plugins bundled with OpenSearch Dashboards. A plugin
+# found there without an entry in _GITHUB_ADVISORY_REPOSITORIES is reported, so a
+# newly bundled plugin is not silently left unchecked.
+_OPENSEARCH_DASHBOARDS_PLUGIN_RE = re.compile(
+    r"/opensearch-dashboards-[^/]+/plugins/[^/]+/package\.json$"
+)
+
+_GITHUB_ADVISORY_REPORT = "github_advisories.json"
+_GITHUB_ADVISORY_SCANNER = "stack_scanner GitHub repository advisories"
+
+# The leading numeric part of a version, e.g. "1.16.2" of "v1.16.2-stackable26.11.0".
+_VERSION_RE = re.compile(r"v?(\d+(?:\.\d+)*)")
+_CONSTRAINT_RE = re.compile(r"^(>=|=>|<=|=<|==|>|<|=)?\s*(\S+)$")
+_INTERVAL_RE = re.compile(r"^([\[(])\s*([^,\s]*)\s*,\s*([^,\s]*)\s*([\])])$")
+
+_github_advisory_cache: dict[str, list[dict] | None] = {}
+
+
+def _parse_version(text: str) -> tuple[int, ...] | None:
+    match = _VERSION_RE.match(text.strip())
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
+    """Compare two versions, padding the shorter one with zeros."""
+    length = max(len(left), len(right))
+    left = left + (0,) * (length - len(left))
+    right = right + (0,) * (length - len(right))
+    return (left > right) - (left < right)
+
+
+def _parse_version_range(
+    text: str,
+) -> list[list[tuple[str, tuple[int, ...]]]] | None:
+    """Parse the vulnerable version range of a GitHub repository advisory.
+
+    Advisories without a package ecosystem have a free text range, so several
+    notations are supported: ">= 3.0.0, < 3.8.0", "< 3.4", "[439, 480)" and
+    alternatives separated by ";". The result is a list of alternatives, each a list
+    of (operator, version) constraints that all have to hold. None is returned if
+    the range can't be parsed.
+    """
+    alternatives: list[list[tuple[str, tuple[int, ...]]]] = []
+    for alternative in re.split(r";|\|\|", text):
+        alternative = alternative.strip()
+        if not alternative:
+            continue
+
+        interval = _INTERVAL_RE.match(alternative)
+        if interval is not None:
+            lower_bracket, lower, upper, upper_bracket = interval.groups()
+            constraints = []
+            if lower:
+                lower_version = _parse_version(lower)
+                if lower_version is None:
+                    return None
+                constraints.append(
+                    (">=" if lower_bracket == "[" else ">", lower_version)
+                )
+            if upper:
+                upper_version = _parse_version(upper)
+                if upper_version is None:
+                    return None
+                constraints.append(
+                    ("<=" if upper_bracket == "]" else "<", upper_version)
+                )
+            alternatives.append(constraints)
+            continue
+
+        constraints = []
+        for part in alternative.split(","):
+            match = _CONSTRAINT_RE.match(part.strip())
+            if match is None:
+                return None
+            operator = {"=>": ">=", "=<": "<=", "==": "=", None: "="}.get(
+                match.group(1), match.group(1)
+            )
+            version = _parse_version(match.group(2))
+            if version is None:
+                return None
+            constraints.append((operator, version))
+
+        # Some advisories list one bound per release line, e.g.
+        # "<1.3.14.0, <2.11.1.0". Those can't all hold at once, so each one is
+        # treated as an alternative of its own instead. This may report a version
+        # between the release lines, which is better than missing one.
+        upper_bounds = [c for c in constraints if c[0] in ("<", "<=")]
+        lower_bounds = [c for c in constraints if c[0] in (">", ">=")]
+        if len(upper_bounds) > 1 or len(lower_bounds) > 1:
+            alternatives.extend([constraint] for constraint in constraints)
+        else:
+            alternatives.append(constraints)
+
+    return alternatives or None
+
+
+def _version_in_range(
+    version: tuple[int, ...], alternatives: list[list[tuple[str, tuple[int, ...]]]]
+) -> bool:
+    checks = {
+        "<": lambda result: result < 0,
+        "<=": lambda result: result <= 0,
+        ">": lambda result: result > 0,
+        ">=": lambda result: result >= 0,
+        "=": lambda result: result == 0,
+    }
+    return any(
+        all(
+            checks[operator](_compare_versions(version, bound))
+            for operator, bound in constraints
+        )
+        for constraints in alternatives
+    )
+
+
+def _is_affected(version: tuple[int, ...], vulnerability: dict) -> bool:
+    """Check whether a version is affected by one package entry of an advisory.
+
+    Some advisories give a range without an upper bound, such as ">= 0.33.1" with
+    "0.37.2" as patched version. A version at or above the highest patched version
+    is therefore never reported. A range that can't be parsed is reported as
+    affected, so the advisory can be assessed instead of being missed.
+    """
+    patched_versions = [
+        patched
+        for patched in (
+            _parse_version(match)
+            for match in re.findall(
+                r"\d+(?:\.\d+)*", vulnerability.get("patched_versions") or ""
+            )
+        )
+        if patched is not None
+    ]
+    if patched_versions and _compare_versions(version, max(patched_versions)) >= 0:
+        return False
+
+    version_range = vulnerability.get("vulnerable_version_range") or ""
+    alternatives = _parse_version_range(version_range)
+    if alternatives is None:
+        print(f"WARNING: Can't parse the version range {version_range!r}")
+        return True
+    return _version_in_range(version, alternatives)
+
+
+def _get_github_advisories(repository: str) -> list[dict] | None:
+    """Fetch the published security advisories of a GitHub repository, or None on failure.
+
+    The advisories are cached, so each repository is only requested once per run.
+    A GITHUB_TOKEN environment variable is used if set, without one GitHub allows
+    60 requests per hour.
+    """
+    if repository in _github_advisory_cache:
+        return _github_advisory_cache[repository]
+
+    advisories: list[dict] | None = []
+    page = 1
+    while advisories is not None:
+        url = (
+            f"https://api.github.com/repos/{repository}/security-advisories"
+            f"?state=published&per_page=100&page={page}"
+        )
+        request = urllib.request.Request(url)
+        request.add_header("Accept", "application/vnd.github+json")
+        request.add_header("User-Agent", "stack-scanner")
+        token = os.environ.get("GITHUB_TOKEN")
+        if token:
+            request.add_header("Authorization", f"Bearer {token}")
+
+        try:
+            with urllib.request.urlopen(request) as response:
+                page_advisories = json.load(response)
+        except (urllib.error.URLError, json.JSONDecodeError) as error:
+            print(f"Failed to fetch the advisories of {repository}: {error}")
+            advisories = None
+            break
+
+        advisories.extend(page_advisories)
+        if len(page_advisories) < 100:
+            break
+        page += 1
+
+    if advisories is not None:
+        advisories = [a for a in advisories if not a.get("withdrawn_at")]
+    _github_advisory_cache[repository] = advisories
+    return advisories
+
+
+def _purl_without_version(purl: str) -> str:
+    return purl.split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[0]
+
+
+def _advisory_to_vulnerability(
+    advisory: dict, bom_ref: str, component_name: str, patched_versions: list[str]
+) -> dict:
+    """Convert a GitHub repository advisory to a CycloneDX vulnerability."""
+    ratings: list[dict] = [
+        {
+            "source": {"name": "GitHub"},
+            "severity": advisory.get("severity") or "unknown",
+        }
+    ]
+    cvss_severities = advisory.get("cvss_severities") or {}
+    for key, method in (("cvss_v3", "CVSSv3"), ("cvss_v4", "CVSSv4")):
+        cvss = cvss_severities.get(key) or {}
+        if cvss.get("score") and cvss.get("vector_string"):
+            if cvss["vector_string"].startswith("CVSS:3.1/"):
+                method = "CVSSv31"
+            ratings.append(
+                {
+                    "source": {"name": "GitHub"},
+                    "method": method,
+                    "score": cvss["score"],
+                    "vector": cvss["vector_string"],
+                }
+            )
+
+    ghsa_id = advisory["ghsa_id"]
+    vulnerability = {
+        "id": advisory.get("cve_id") or ghsa_id,
+        "source": {"name": "GitHub", "url": advisory.get("html_url")},
+        "references": [{"id": ghsa_id, "source": {"name": "GitHub"}}],
+        "ratings": ratings,
+        "cwes": [
+            int(cwe_id.removeprefix("CWE-"))
+            for cwe_id in advisory.get("cwe_ids") or []
+            if cwe_id.removeprefix("CWE-").isdigit()
+        ],
+        "description": advisory.get("summary") or "",
+        "detail": advisory.get("description") or "",
+        "advisories": [{"url": advisory.get("html_url")}],
+        "affects": [{"ref": bom_ref}],
+    }
+    if patched_versions:
+        vulnerability["recommendation"] = (
+            f"Upgrade {component_name} to version {', '.join(patched_versions)}"
+        )
+    return vulnerability
+
+
+def _write_github_advisory_report(sbom: dict, report_path: str) -> bool:
+    """Check the SBOM against GitHub repository advisories and write a CycloneDX report.
+
+    See _GITHUB_ADVISORY_REPOSITORIES for why this is needed. Each component whose
+    purl is mapped to a repository is checked against the advisories of that
+    repository, comparing the leading numeric part of its version. So patches
+    Stackable backported are not taken into account.
+
+    Returns whether a report was written. No report is written if the SBOM has no
+    mapped component, or if the advisories of a repository could not be fetched: an
+    incomplete report would resolve the findings of the missing repository in
+    SecObserve.
+    """
+    components = []
+    vulnerabilities = []
+    checked: set[tuple[str, tuple[int, ...]]] = set()
+
+    for component in sbom.get("components", []):
+        purl = component.get("purl") or ""
+        repository = _GITHUB_ADVISORY_REPOSITORIES.get(_purl_without_version(purl))
+        if repository is None:
+            location = next(
+                (
+                    p.get("value", "")
+                    for p in component.get("properties", [])
+                    if p.get("name") == "syft:location:0:path"
+                ),
+                "",
+            )
+            if purl.startswith("pkg:npm/") and _OPENSEARCH_DASHBOARDS_PLUGIN_RE.search(
+                location
+            ):
+                print(
+                    f"WARNING: The OpenSearch Dashboards plugin {purl} has no GitHub "
+                    "repository in _GITHUB_ADVISORY_REPOSITORIES, its advisories are "
+                    "not checked"
+                )
+            continue
+
+        version = _parse_version(component.get("version") or "")
+        if version is None:
+            print(f"WARNING: Can't parse the version of {purl}, not checking it")
+            continue
+
+        # Several components of the same project and version, such as the main
+        # module and a dependency on it, would report each advisory twice.
+        if (repository, version) in checked:
+            continue
+        checked.add((repository, version))
+
+        advisories = _get_github_advisories(repository)
+        if advisories is None:
+            print(
+                f"WARNING: Not uploading GitHub advisories, the advisories of "
+                f"{repository} could not be fetched"
+            )
+            return False
+
+        bom_ref = component.get("bom-ref") or f"stack-scanner-advisory-{purl}"
+        components.append({**component, "bom-ref": bom_ref})
+        for advisory in advisories:
+            affected_entries = [
+                vulnerability
+                for vulnerability in advisory.get("vulnerabilities") or []
+                if _is_affected(version, vulnerability)
+            ]
+            if not affected_entries:
+                continue
+            patched_versions = sorted(
+                {
+                    entry["patched_versions"].strip()
+                    for entry in affected_entries
+                    if (entry.get("patched_versions") or "").strip()
+                }
+            )
+            print(
+                f"{purl} is affected by {advisory.get('cve_id') or advisory['ghsa_id']} "
+                f"of {repository}"
+            )
+            vulnerabilities.append(
+                _advisory_to_vulnerability(
+                    advisory, bom_ref, component.get("name") or "", patched_versions
+                )
+            )
+
+    if not components:
+        return False
+
+    report = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "tools": {
+                "components": [
+                    {"type": "application", "name": _GITHUB_ADVISORY_SCANNER}
+                ]
+            },
+            # The image the SBOM belongs to, so SecObserve shows the findings for
+            # the same image as the ones of Trivy and Grype.
+            "component": sbom.get("metadata", {}).get("component", {}),
+        },
+        "components": components,
+        "vulnerabilities": vulnerabilities,
+    }
+    with open(report_path, "w") as f:
+        json.dump(report, f)
+    return True
+
+
 def scan_image(
     secobserve_api_token: str,
     image: str,
@@ -1133,6 +1531,7 @@ def scan_image(
     upload_sbom: Optional[bool] = False,
 ) -> None:
     mode = "sbom"
+    upload_advisories = False
     extract_sbom_cmd = [
         "cosign",
         "verify-attestation",
@@ -1162,6 +1561,11 @@ def scan_image(
             ):
                 component["name"] = "redhat"
 
+        if not upload_sbom:
+            upload_advisories = _write_github_advisory_report(
+                sbom, f"/tmp/stackable/{_GITHUB_ADVISORY_REPORT}"
+            )
+
         _add_product_component(sbom, product_name, branch_name)
 
         with open("/tmp/stackable/bom.json", "w") as f:
@@ -1172,7 +1576,7 @@ def scan_image(
 
     env = _build_base_env(secobserve_api_token, product_name, branch_name)
     env["TARGET"] = image if mode == "image" else "/tmp/bom.json"
-    _run_combined_scan(env, mode, upload_sbom)
+    _run_combined_scan(env, mode, upload_sbom, upload_advisories)
 
 
 if __name__ == "__main__":
