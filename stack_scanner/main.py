@@ -1170,13 +1170,47 @@ _GITHUB_ADVISORY_REPOSITORIES = {
     "pkg:npm/opensearch-security-dashboards": "opensearch-project/security-dashboards-plugin",
     "pkg:npm/reports-dashboards": "opensearch-project/dashboards-reporting",
     "pkg:npm/searchRelevanceDashboards": "opensearch-project/dashboards-search-relevance",
+    # The plugins bundled with OpenSearch. Many of their advisories list a Maven
+    # package but still did not reach GitHub's global advisory database.
+    "pkg:maven/org.opensearch.plugin/repository-azure": "opensearch-project/OpenSearch",
+    "pkg:maven/org.opensearch.plugin/telemetry-otel": "opensearch-project/OpenSearch",
+    "pkg:maven/org.opensearch/opensearch-alerting": "opensearch-project/alerting",
+    "pkg:maven/org.opensearch/opensearch-anomaly-detection": "opensearch-project/anomaly-detection",
+    "pkg:maven/org.opensearch/opensearch-asynchronous-search": "opensearch-project/asynchronous-search",
+    "pkg:maven/org.opensearch/opensearch-cross-cluster-replication": "opensearch-project/cross-cluster-replication",
+    "pkg:maven/org.opensearch/opensearch-custom-codecs": "opensearch-project/custom-codecs",
+    "pkg:maven/org.opensearch/opensearch-flow-framework": "opensearch-project/flow-framework",
+    "pkg:maven/org.opensearch/opensearch-geospatial": "opensearch-project/geospatial",
+    "pkg:maven/org.opensearch/opensearch-index-management": "opensearch-project/index-management",
+    "pkg:maven/org.opensearch/opensearch-job-scheduler": "opensearch-project/job-scheduler",
+    "pkg:maven/org.opensearch/opensearch-knn": "opensearch-project/k-NN",
+    "pkg:maven/org.opensearch/opensearch-ml": "opensearch-project/ml-commons",
+    "pkg:maven/org.opensearch/opensearch-neural-search": "opensearch-project/neural-search",
+    "pkg:maven/org.opensearch/opensearch-notifications": "opensearch-project/notifications",
+    "pkg:maven/org.opensearch/opensearch-notifications-core": "opensearch-project/notifications",
+    "pkg:maven/org.opensearch/opensearch-observability": "opensearch-project/observability",
+    "pkg:maven/org.opensearch/opensearch-reports-scheduler": "opensearch-project/reporting",
+    "pkg:maven/org.opensearch/opensearch-search-relevance": "opensearch-project/search-relevance",
+    "pkg:maven/org.opensearch/opensearch-security": "opensearch-project/security",
+    "pkg:maven/org.opensearch/opensearch-security-analytics": "opensearch-project/security-analytics",
+    "pkg:maven/org.opensearch/opensearch-skills": "opensearch-project/skills",
+    "pkg:maven/org.opensearch/opensearch-system-templates": "opensearch-project/opensearch-system-templates",
+    "pkg:maven/org.opensearch/opensearch-ubi": "opensearch-project/user-behavior-insights",
+    "pkg:maven/org.opensearch/query-insights": "opensearch-project/query-insights",
+    # Syft can't read the Maven coordinates of some plugin jars and derives them
+    # from the file name instead.
+    "pkg:maven/opensearch-security-spi/opensearch-security-spi": "opensearch-project/security",
+    "pkg:maven/opensearch-sql/opensearch-sql": "opensearch-project/sql",
+    "pkg:maven/prometheus-exporter/prometheus-exporter": "opensearch-project/opensearch-prometheus-exporter",
+    # Bundled with the skills plugin.
+    "pkg:maven/org.opensearch/opensearch-sql-thin": "opensearch-project/sql",
 }
 
-# The package.json files of the plugins bundled with OpenSearch Dashboards. A plugin
-# found there without an entry in _GITHUB_ADVISORY_REPOSITORIES is reported, so a
-# newly bundled plugin is not silently left unchecked.
-_OPENSEARCH_DASHBOARDS_PLUGIN_RE = re.compile(
-    r"/opensearch-dashboards-[^/]+/plugins/[^/]+/package\.json$"
+# The plugin directories of OpenSearch and OpenSearch Dashboards. A plugin
+# directory without any component mapped in _GITHUB_ADVISORY_REPOSITORIES is
+# reported, so a newly bundled plugin is not silently left unchecked.
+_OPENSEARCH_PLUGIN_DIRECTORY_RE = re.compile(
+    r"/opensearch-(?:dashboards-)?\d[^/]*/plugins/([^/]+)/"
 )
 
 _GITHUB_ADVISORY_REPORT = "github_advisories.json"
@@ -1184,7 +1218,7 @@ _GITHUB_ADVISORY_SCANNER = "stack_scanner GitHub repository advisories"
 
 # The leading numeric part of a version, e.g. "1.16.2" of "v1.16.2-stackable26.11.0".
 _VERSION_RE = re.compile(r"v?(\d+(?:\.\d+)*)")
-_CONSTRAINT_RE = re.compile(r"^(>=|=>|<=|=<|==|>|<|=)?\s*(\S+)$")
+_CONSTRAINT_RE = re.compile(r"(>=|=>|<=|=<|==|>|<|=)?\s*(v?\d[^\s,]*)")
 _INTERVAL_RE = re.compile(r"^([\[(])\s*([^,\s]*)\s*,\s*([^,\s]*)\s*([\])])$")
 
 _github_advisory_cache: dict[str, list[dict] | None] = {}
@@ -1243,27 +1277,38 @@ def _parse_version_range(
             alternatives.append(constraints)
             continue
 
-        constraints = []
+        # A comma separated part can hold several constraints separated by spaces,
+        # e.g. ">= 3.0.0 < 3.7.0".
+        parts: list[list[tuple[str, tuple[int, ...]]]] = []
         for part in alternative.split(","):
-            match = _CONSTRAINT_RE.match(part.strip())
-            if match is None:
+            part = part.strip()
+            part_constraints = []
+            position = 0
+            for match in _CONSTRAINT_RE.finditer(part):
+                if part[position : match.start()].strip():
+                    return None
+                operator = {"=>": ">=", "=<": "<=", "==": "=", None: "="}.get(
+                    match.group(1), match.group(1)
+                )
+                version = _parse_version(match.group(2))
+                if version is None:
+                    return None
+                part_constraints.append((operator, version))
+                position = match.end()
+            if not part_constraints or part[position:].strip():
                 return None
-            operator = {"=>": ">=", "=<": "<=", "==": "=", None: "="}.get(
-                match.group(1), match.group(1)
-            )
-            version = _parse_version(match.group(2))
-            if version is None:
-                return None
-            constraints.append((operator, version))
+            parts.append(part_constraints)
 
-        # Some advisories list one bound per release line, e.g.
-        # "<1.3.14.0, <2.11.1.0". Those can't all hold at once, so each one is
-        # treated as an alternative of its own instead. This may report a version
-        # between the release lines, which is better than missing one.
+        # Some advisories list the bounds of several release lines separated by
+        # commas, e.g. "<1.3.14.0, <2.11.1.0" or "< 2.19.6, >= 3.0.0 < 3.7.0". Those
+        # can't all hold at once, so each part is treated as an alternative of its
+        # own instead. This may report a version between the release lines, which is
+        # better than missing one.
+        constraints = [constraint for part in parts for constraint in part]
         upper_bounds = [c for c in constraints if c[0] in ("<", "<=")]
         lower_bounds = [c for c in constraints if c[0] in (">", ">=")]
         if len(upper_bounds) > 1 or len(lower_bounds) > 1:
-            alternatives.extend([constraint] for constraint in constraints)
+            alternatives.extend(parts)
         else:
             alternatives.append(constraints)
 
@@ -1429,28 +1474,34 @@ def _write_github_advisory_report(sbom: dict, report_path: str) -> bool:
     components = []
     vulnerabilities = []
     checked: set[tuple[str, tuple[int, ...]]] = set()
+    plugin_directories: set[str] = set()
+    checked_plugin_directories: set[str] = set()
 
     for component in sbom.get("components", []):
         purl = component.get("purl") or ""
         repository = _GITHUB_ADVISORY_REPOSITORIES.get(_purl_without_version(purl))
+
+        location = next(
+            (
+                p.get("value", "")
+                for p in component.get("properties", [])
+                if p.get("name") == "syft:location:0:path"
+            ),
+            "",
+        )
+        plugin_directory = _OPENSEARCH_PLUGIN_DIRECTORY_RE.search(location)
+        if plugin_directory is not None:
+            plugin_directories.add(plugin_directory.group(1))
+
         if repository is None:
-            location = next(
-                (
-                    p.get("value", "")
-                    for p in component.get("properties", [])
-                    if p.get("name") == "syft:location:0:path"
-                ),
-                "",
-            )
-            if purl.startswith("pkg:npm/") and _OPENSEARCH_DASHBOARDS_PLUGIN_RE.search(
-                location
-            ):
-                print(
-                    f"WARNING: The OpenSearch Dashboards plugin {purl} has no GitHub "
-                    "repository in _GITHUB_ADVISORY_REPOSITORIES, its advisories are "
-                    "not checked"
-                )
             continue
+
+        # Plugins built by Stackable, such as the security plugin, are listed with
+        # the location of their own SBOM instead of the plugin directory, so a
+        # directory also counts as checked if a mapped component has its name.
+        if plugin_directory is not None:
+            checked_plugin_directories.add(plugin_directory.group(1))
+        checked_plugin_directories.add(component.get("name") or "")
 
         version = _parse_version(component.get("version") or "")
         if version is None:
@@ -1497,6 +1548,13 @@ def _write_github_advisory_report(sbom: dict, report_path: str) -> bool:
                     advisory, bom_ref, component.get("name") or "", patched_versions
                 )
             )
+
+    for plugin_directory in sorted(plugin_directories - checked_plugin_directories):
+        print(
+            f"WARNING: The plugin directory {plugin_directory} has no component with a "
+            "GitHub repository in _GITHUB_ADVISORY_REPOSITORIES, its advisories are "
+            "not checked"
+        )
 
     if not components:
         return False

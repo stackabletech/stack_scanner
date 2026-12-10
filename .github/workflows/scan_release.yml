@@ -42,4 +42,6 @@ jobs:
         id: scan
         env:
           RELEASE: ${{ github.event.inputs.release }}
+          # Raises the GitHub API rate limit for fetching repository advisories
+          GITHUB_TOKEN: ${{ github.token }}
         run: poetry run python stack_scanner/main.py scan-release ${{ secrets.SECOBSERVE_API_TOKEN }} "$RELEASE"

@@ -41,4 +41,6 @@ jobs:
           IMAGE: ${{ github.event.inputs.image }}
           PRODUCT_NAME: ${{ github.event.inputs.product_name }}
           PRODUCT_VERSION: ${{ github.event.inputs.product_version }}
+          # Raises the GitHub API rate limit for fetching repository advisories
+          GITHUB_TOKEN: ${{ github.token }}
         run: poetry run python stack_scanner/main.py scan-image ${{ secrets.SECOBSERVE_API_TOKEN }} "$IMAGE" "$PRODUCT_NAME" "$PRODUCT_VERSION"

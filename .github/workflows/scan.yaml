@@ -43,6 +43,9 @@ jobs:
       - name: Install deps
         run: poetry install
       - name: Scan dev plus current and previous release
+        env:
+          # Raises the GitHub API rate limit for fetching repository advisories
+          GITHUB_TOKEN: ${{ github.token }}
         run: poetry run python stack_scanner/main.py scan-latest ${{ secrets.SECOBSERVE_API_TOKEN }}
       - name: Report success to Oh Dear
         if: success() && github.event_name == 'schedule'
