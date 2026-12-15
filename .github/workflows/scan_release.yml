@@ -38,10 +38,28 @@ jobs:
           chmod +x /usr/local/bin/cyclonedx
       - name: Install deps
         run: poetry install
+      # SBOMs are cached by image digest, so the SBOMs of the release images, which
+      # don't change, are not verified and downloaded again on every run.
+      - name: Restore SBOM cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/stack_scanner/sboms
+          key: sboms-${{ github.run_id }}
+          restore-keys: sboms-
       - name: Scan release
         id: scan
         env:
           RELEASE: ${{ github.event.inputs.release }}
           # Raises the GitHub API rate limit for fetching repository advisories
           GITHUB_TOKEN: ${{ github.token }}
+          # Most of a scan is spent waiting for the registry and SecObserve, so more
+          # scans run in parallel than the runner has CPUs.
+          STACK_SCANNER_WORKERS: "8"
         run: poetry run python stack_scanner/main.py scan-release ${{ secrets.SECOBSERVE_API_TOKEN }} "$RELEASE"
+      - name: Save SBOM cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/stack_scanner/sboms
+          key: sboms-${{ github.run_id }}

@@ -1,4 +1,10 @@
+import concurrent.futures
+import contextlib
 import datetime
+import functools
+import gzip
+import io
+import itertools
 import os
 import re
 import shutil
@@ -6,11 +12,15 @@ import subprocess
 import sys
 import json
 import base64
+import tempfile
+import threading
+import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from typing import Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 
 
 # Product images that are not scanned, either because they never run as part of a
@@ -40,6 +50,19 @@ excluded_products = [
     "trino-cli",
 ]
 
+
+def _is_excluded(product_name: str) -> bool:
+    """Check whether a product image is excluded, see excluded_products.
+
+    Newer docker-images revisions nest some images below a directory, such as
+    "testing-tools/hive", so an excluded name also excludes everything below it.
+    """
+    return any(
+        product_name == excluded or product_name.startswith(f"{excluded}/")
+        for excluded in excluded_products
+    )
+
+
 REGISTRY_URL = "oci.stackable.tech"
 HARBOR_API_BASE = f"https://{REGISTRY_URL}/api/v2.0"
 SDP_PROJECT = "sdp"
@@ -47,6 +70,10 @@ MAX_AGE_DAYS = 180
 SECOBSERVE_API_BASE_URL = "https://secobserve-backend.stackable.tech"
 SECOBSERVE_SCANNER_IMAGE = "oci.stackable.tech/stackable/secobserve-scanners:latest"
 DEV_RELEASE = "0.0.0-dev"
+
+# Seconds to wait for an HTTP response. Without a timeout a stalled connection
+# would block the run until the CI job is cancelled.
+_HTTP_TIMEOUT = 60
 
 _PR_TAG_RE = re.compile(r"-pr\d+")
 
@@ -129,11 +156,11 @@ def _get_operator_helm_values(operator: str, release: str) -> dict | None:
 
         request = urllib.request.Request(url)
         request.add_header("User-Agent", "stack-scanner")
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT) as response:
             values = yaml.safe_load(response.read())
     except ImportError:
         print("WARNING: PyYAML is not available, cannot read operator Helm values.")
-    except (urllib.error.URLError, ValueError) as error:
+    except (urllib.error.URLError, TimeoutError, ValueError) as error:
         print(f"WARNING: Could not fetch Helm values from {url}: {error}")
 
     _helm_values_cache[cache_key] = values
@@ -174,8 +201,22 @@ def get_deployed_sidecar_tags(image_name: str, release: str) -> list[str]:
     return tags
 
 
-def harbor_api_request(path: str, params: dict | None = None) -> list | dict | None:
-    """Make a request to the Harbor API and return parsed JSON, or None on failure."""
+class _NotFound:
+    """Returned by harbor_api_request when Harbor answers 404 Not Found."""
+
+
+NOT_FOUND = _NotFound()
+
+
+def harbor_api_request(
+    path: str, params: dict | None = None
+) -> list | dict | _NotFound | None:
+    """Make a request to the Harbor API and return parsed JSON.
+
+    Returns NOT_FOUND if the requested resource does not exist, and None on any
+    other failure. Requests that time out or fail to connect are retried, because
+    Harbor occasionally stalls for longer than the timeout.
+    """
     url = f"{HARBOR_API_BASE}{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -188,12 +229,27 @@ def harbor_api_request(path: str, params: dict | None = None) -> list | dict | N
         credentials = base64.b64encode(f"{username}:{password}".encode()).decode()
         request.add_header("Authorization", f"Basic {credentials}")
 
-    try:
-        with urllib.request.urlopen(request) as response:
-            return json.load(response)
-    except (urllib.error.URLError, json.JSONDecodeError) as error:
-        print(f"Harbor API request failed for {path}: {error}")
-        return None
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return NOT_FOUND
+            print(f"Harbor API request failed for {path}: {error}")
+            return None
+        except (urllib.error.URLError, TimeoutError) as error:
+            print(
+                f"Harbor API request failed for {path} "
+                f"(attempt {attempt} of {attempts}): {error}"
+            )
+            if attempt < attempts:
+                time.sleep(5)
+        except json.JSONDecodeError as error:
+            print(f"Harbor API request failed for {path}: {error}")
+            return None
+    return None
 
 
 def _iter_harbor_tagged_artifacts(
@@ -216,7 +272,7 @@ def _iter_harbor_tagged_artifacts(
         artifacts = harbor_api_request(
             path, {"page": page, "page_size": page_size, "with_tag": "true"}
         )
-        if artifacts is None:
+        if artifacts is None or artifacts is NOT_FOUND:
             return None
 
         if not artifacts:
@@ -298,7 +354,7 @@ def get_project_repositories(project: str) -> set[str] | None:
             f"/projects/{project}/repositories",
             {"page": page, "page_size": page_size},
         )
-        if result is None:
+        if result is None or result is NOT_FOUND:
             return None
 
         if not result:
@@ -483,10 +539,15 @@ def get_latest_github_release(owner: str, repo: str) -> str | None:
     request.add_header("User-Agent", "stack-scanner")
 
     try:
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT) as response:
             data = json.load(response)
             return data["tag_name"]
-    except (urllib.error.URLError, json.JSONDecodeError, KeyError) as error:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        KeyError,
+    ) as error:
         print(f"Failed to fetch latest {owner}/{repo} release: {error}")
         return None
 
@@ -559,10 +620,10 @@ def _download_file(url: str, path: str) -> bool:
     request.add_header("User-Agent", "stack-scanner")
 
     try:
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT) as response:
             with open(path, "wb") as f:
                 f.write(response.read())
-    except urllib.error.URLError as error:
+    except (urllib.error.URLError, TimeoutError) as error:
         print(f"Failed to download {url}: {error}")
         return False
 
@@ -604,16 +665,18 @@ def _convert_to_cyclonedx_json(input_path: str, output_path: str) -> bool:
     return True
 
 
-def scan_github_release_sboms(
+def collect_github_release_sbom_jobs(
     secobserve_api_token: str, upload_sbom: Optional[bool] = False
-) -> None:
-    """Download and scan the SBOMs of the latest release of each GitHub project.
+) -> list["ScanJob"]:
+    """Download the SBOMs of the latest release of each GitHub project.
 
     The projects in GITHUB_SBOM_RELEASES publish CycloneDX SBOMs as release
-    assets next to their binaries. Each asset is downloaded, normalised to
-    CycloneDX JSON 1.5 and scanned with Trivy and Grype in SBOM mode.
+    assets next to their binaries. Each asset is downloaded and normalised to
+    CycloneDX JSON 1.5, and a job scanning it with Trivy and Grype in SBOM mode is
+    returned for it.
     """
     os.makedirs(_SBOM_DOWNLOAD_DIR, exist_ok=True)
+    jobs: list[ScanJob] = []
 
     for project in GITHUB_SBOM_RELEASES:
         repository = project["repository"]
@@ -630,7 +693,7 @@ def scan_github_release_sboms(
         # after the bare version, which also makes for a nicer branch name.
         version = tag.removeprefix("v")
 
-        print(f"Scanning {product_name} {tag}")
+        print(f"Collecting the SBOMs of {product_name} {tag}")
 
         for asset in project["assets"]:
             file_name = asset["file"].format(tag=tag, version=version)
@@ -649,13 +712,89 @@ def scan_github_release_sboms(
             ):
                 continue
 
-            scan_sbom(
-                secobserve_api_token,
-                json_name,
-                product_name,
-                f"{version}{asset.get('branch_suffix', '')}",
-                upload_sbom=upload_sbom,
+            jobs.append(
+                ScanJob(
+                    f"{product_name} {json_name}",
+                    functools.partial(
+                        scan_sbom,
+                        secobserve_api_token,
+                        json_name,
+                        product_name,
+                        f"{version}{asset.get('branch_suffix', '')}",
+                        upload_sbom=upload_sbom,
+                    ),
+                    product_name,
+                )
             )
+
+    return jobs
+
+
+class ScanJob(NamedTuple):
+    """One target to scan and upload, see run_jobs."""
+
+    label: str
+    # Returns whether the target was scanned and its results uploaded.
+    run: Callable[[], bool]
+    # The SecObserve product the results are uploaded to, see _interleave_products.
+    product: str
+
+
+class _JobOutput(io.TextIOBase):
+    """Replacement for sys.stdout that keeps the output of parallel jobs apart.
+
+    The output of a job is collected while it runs and written in one piece when
+    it ends, so the logs of jobs running at the same time don't interleave. The
+    output of every other thread is written immediately.
+    """
+
+    def __init__(self, stream: io.TextIOBase) -> None:
+        super().__init__()
+        self._stream = stream
+        self._local = threading.local()
+        self._lock = threading.Lock()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        buffer = getattr(self._local, "buffer", None)
+        if buffer is not None:
+            buffer.append(text)
+        else:
+            with self._lock:
+                self._stream.write(text)
+                self._stream.flush()
+        return len(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            self._stream.flush()
+
+    @contextlib.contextmanager
+    def capture(self) -> Iterator[None]:
+        """Collect the output of the current thread and write it when done."""
+        self._local.buffer = []
+        try:
+            yield
+        finally:
+            text = "".join(self._local.buffer)
+            self._local.buffer = None
+            self.write(text)
+
+
+# The scanner containers mount /tmp/stackable at /tmp. The scanner databases are
+# kept there so they are downloaded once per run, see update_scanner_databases.
+_SCANNER_CACHE_ENV = {
+    "TMPDIR": "/tmp/trivy_tmp",
+    "TRIVY_CACHE_DIR": "/tmp/trivy_cache",
+    "GRYPE_DB_CACHE_DIR": "/tmp/grype_db_cache",
+}
+
+# Every job gets a directory of its own for the files it hands to the scanner
+# container, so jobs running in parallel don't overwrite each other's files.
+_JOBS_DIR = "/tmp/stackable/jobs"
+_JOBS_CONTAINER_DIR = "/tmp/jobs"
 
 
 def _build_base_env(
@@ -667,10 +806,69 @@ def _build_base_env(
         "SO_API_TOKEN": secobserve_api_token,
         "SO_BRANCH_NAME": branch_name,
         "SO_SUPPRESS_LICENSES": "true",
-        "TMPDIR": "/tmp/trivy_tmp",
-        "TRIVY_CACHE_DIR": "/tmp/trivy_cache",
-        "GRYPE_DB_CACHE_DIR": "/tmp/grype_db_cache",
+        **_SCANNER_CACHE_ENV,
+        # The databases are downloaded before the scans start. Scans running in
+        # parallel must not update them while other scans read them.
+        "TRIVY_SKIP_DB_UPDATE": "true",
+        "TRIVY_SKIP_JAVA_DB_UPDATE": "true",
+        "GRYPE_DB_AUTO_UPDATE": "false",
+        # Trivy's default file system cache is a database that only one Trivy
+        # process can open at a time, which serialises parallel scans. Nothing in
+        # it is reused across scans, so it is kept in memory instead.
+        "TRIVY_CACHE_BACKEND": "memory",
     }
+
+
+def update_scanner_databases() -> bool:
+    """Pull the scanner image and download the Trivy and Grype databases.
+
+    This runs once before the scans start, so the scans can skip updating the
+    databases, see _build_base_env. Returns whether the databases are available.
+    """
+    pull = subprocess.run(["docker", "pull", "--quiet", SECOBSERVE_SCANNER_IMAGE])
+    if pull.returncode != 0:
+        print(
+            f"WARNING: Could not pull {SECOBSERVE_SCANNER_IMAGE}, using the local one"
+        )
+
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        "/tmp/stackable:/tmp",
+    ]
+    for key, value in _SCANNER_CACHE_ENV.items():
+        cmd.extend(["-e", f"{key}={value}"])
+    cmd.extend(
+        [
+            SECOBSERVE_SCANNER_IMAGE,
+            "-c",
+            "trivy image --download-db-only --no-progress && grype db update",
+        ]
+    )
+
+    print("Downloading the Trivy and Grype databases")
+    return subprocess.run(cmd).returncode == 0
+
+
+@contextlib.contextmanager
+def _job_directory() -> Iterator[tuple[str, str]]:
+    """Create a directory for the files of one job and remove it afterwards.
+
+    Yields its path on the host and the path the scanner container sees it at.
+    """
+    os.makedirs(_JOBS_DIR, exist_ok=True)
+    path = tempfile.mkdtemp(dir=_JOBS_DIR)
+    # mkdtemp restricts access to the current user, but the scanner container may
+    # run as another one.
+    os.chmod(path, 0o755)
+    try:
+        yield path, f"{_JOBS_CONTAINER_DIR}/{os.path.basename(path)}"
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 # Report file names written inside the scanner container. Trivy and Grype scan
@@ -683,7 +881,8 @@ def _combined_scan_script(
     env: dict,
     mode: str,
     upload_sbom: Optional[bool] = False,
-    upload_advisories: bool = False,
+    advisory_report: str | None = None,
+    trivy_library_only: bool = False,
 ) -> str:
     """Return a shell script that scans with Trivy and Grype, then uploads results.
 
@@ -699,35 +898,47 @@ def _combined_scan_script(
 
     The existing per-scanner entrypoints are reused (with ``SO_UPLOAD=false`` so
     they only scan) to avoid duplicating the scanner invocation flags here.
+
+    The script exits with a non-zero status if a scan or an upload failed. The
+    upload scripts are run with ``sh -e``, because without it they report success
+    even when the upload failed.
     """
 
     if upload_sbom:
-        if mode == "sbom":
-            script = f"SO_FILE_NAME={env.get('TARGET')} file_upload_sbom.sh\n"
-        else:
-            print(f"Can't upload SBOM because mode is {mode}")
-            script = ""
-    else:
-        script = (
-            "export TRIVY_NO_PROGRESS=true\n"
-            f"SO_UPLOAD=false REPORT_NAME={_TRIVY_REPORT} /entrypoints/entrypoint_trivy_{mode}.sh &\n"
-            "trivy_pid=$!\n"
-            f"SO_UPLOAD=false REPORT_NAME={_GRYPE_REPORT} /entrypoints/entrypoint_grype_{mode}.sh &\n"
-            "grype_pid=$!\n"
-            'wait "$trivy_pid" || echo "WARNING: Trivy scan failed"\n'
-            'wait "$grype_pid" || echo "WARNING: Grype scan failed"\n'
-            f"if [ -f {_TRIVY_REPORT} ]; then SO_FILE_NAME={_TRIVY_REPORT} SO_PARSER_NAME=CycloneDX "
-            'file_upload_observations.sh; else echo "WARNING: no Trivy report to upload"; fi\n'
-            f"if [ -f {_GRYPE_REPORT} ]; then SO_FILE_NAME={_GRYPE_REPORT} SO_PARSER_NAME=CycloneDX "
-            'file_upload_observations.sh; else echo "WARNING: no Grype report to upload"; fi\n'
+        target = env.get("TARGET")
+        return f'SO_FILE_NAME={target} sh -e "$(command -v file_upload_sbom.sh)"\n'
+
+    # See _trivy_supports_os.
+    trivy_parameters = (
+        "FURTHER_PARAMETERS='--pkg-types library' " if trivy_library_only else ""
+    )
+    script = (
+        "rc=0\n"
+        "upload() {\n"
+        '  SO_FILE_NAME="$1" SO_PARSER_NAME=CycloneDX '
+        'sh -e "$(command -v file_upload_observations.sh)" '
+        '|| { echo "ERROR: Uploading $1 failed"; rc=1; }\n'
+        "}\n"
+        "export TRIVY_NO_PROGRESS=true\n"
+        f"{trivy_parameters}SO_UPLOAD=false REPORT_NAME={_TRIVY_REPORT} /entrypoints/entrypoint_trivy_{mode}.sh &\n"
+        "trivy_pid=$!\n"
+        f"SO_UPLOAD=false REPORT_NAME={_GRYPE_REPORT} /entrypoints/entrypoint_grype_{mode}.sh &\n"
+        "grype_pid=$!\n"
+        'wait "$trivy_pid" || { echo "ERROR: Trivy scan failed"; rc=1; }\n'
+        'wait "$grype_pid" || { echo "ERROR: Grype scan failed"; rc=1; }\n'
+        # A failed scan can leave an empty report behind, which SecObserve rejects.
+        f"if [ -s {_TRIVY_REPORT} ]; then upload {_TRIVY_REPORT}; "
+        'else echo "WARNING: no Trivy report to upload"; fi\n'
+        f"if [ -s {_GRYPE_REPORT} ]; then upload {_GRYPE_REPORT}; "
+        'else echo "WARNING: no Grype report to upload"; fi\n'
+    )
+    if advisory_report:
+        # Written by _write_github_advisory_report before the container starts.
+        script += (
+            f"cp {advisory_report} {_GITHUB_ADVISORY_REPORT} && "
+            f"upload {_GITHUB_ADVISORY_REPORT}\n"
         )
-        if upload_advisories:
-            # Written by _write_github_advisory_report before the container starts.
-            script += (
-                f"cp /tmp/{_GITHUB_ADVISORY_REPORT} {_GITHUB_ADVISORY_REPORT} && "
-                f"SO_FILE_NAME={_GITHUB_ADVISORY_REPORT} SO_PARSER_NAME=CycloneDX "
-                "file_upload_observations.sh\n"
-            )
+    script += 'exit "$rc"\n'
 
     return script
 
@@ -736,12 +947,17 @@ def _run_combined_scan(
     env: dict,
     mode: str,
     upload_sbom: Optional[bool] = False,
-    upload_advisories: bool = False,
-) -> None:
-    """Run Trivy and Grype in a single container for one target, then upload."""
+    advisory_report: str | None = None,
+    trivy_library_only: bool = False,
+) -> bool:
+    """Run Trivy and Grype in a single container for one target, then upload.
+
+    Returns whether the scans and uploads succeeded.
+    """
     cmd = [
         "docker",
         "run",
+        "--rm",
         "--entrypoint",
         "/bin/sh",
         "-v",
@@ -752,10 +968,27 @@ def _run_combined_scan(
     for key, value in env.items():
         cmd.extend(["-e", f"{key}={value}"])
     cmd.append(SECOBSERVE_SCANNER_IMAGE)
-    cmd.extend(["-c", _combined_scan_script(env, mode, upload_sbom, upload_advisories)])
+    cmd.extend(
+        [
+            "-c",
+            _combined_scan_script(
+                env, mode, upload_sbom, advisory_report, trivy_library_only
+            ),
+        ]
+    )
 
     print(f"docker run (combined trivy+grype, {mode} mode) TARGET={env.get('TARGET')}")
-    subprocess.run(cmd)
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    print(result.stdout, end="")
+    if result.returncode != 0:
+        print(f"ERROR: The scanner container exited with {result.returncode}")
+    return result.returncode == 0
 
 
 def scan_sbom(
@@ -764,15 +997,16 @@ def scan_sbom(
     product_name: str,
     branch_name: str,
     upload_sbom: Optional[bool] = False,
-) -> None:
+) -> bool:
     """Scan a local SBOM file using Trivy and Grype in SBOM mode.
 
     The file must reside under /tmp/stackable/ so it is accessible inside the
-    scanner container (which mounts that directory to /tmp).
+    scanner container (which mounts that directory to /tmp). Returns whether the
+    scans and uploads succeeded.
     """
     env = _build_base_env(secobserve_api_token, product_name, branch_name)
     env["TARGET"] = f"/tmp/{file_name}"
-    _run_combined_scan(env, "sbom", upload_sbom=upload_sbom)
+    return _run_combined_scan(env, "sbom", upload_sbom=upload_sbom)
 
 
 _ARCH_SUFFIXES = ("-amd64", "-arm64")
@@ -795,10 +1029,10 @@ def _filter_redundant_manifest_tags(tags: list[str]) -> list[str]:
     ]
 
 
-def scan_additional_images(
+def collect_additional_image_jobs(
     secobserve_api_token: str, release: str, upload_sbom: Optional[bool] = False
-) -> None:
-    """Scan additional images that are not part of the regular versioned Stackable release.
+) -> list[ScanJob]:
+    """Return the jobs scanning the images that are not part of the regular versioned Stackable release.
 
     For each image the Harbor API is queried for tags pushed within the last
     MAX_AGE_DAYS days.  If the API is unreachable the image is skipped with a
@@ -808,6 +1042,7 @@ def scan_additional_images(
     Images configured with "helm_values_image" additionally get the tag deployed by
     the given release scanned, see get_deployed_sidecar_tags.
     """
+    jobs: list[ScanJob] = []
     for image_config in ADDITIONAL_IMAGES:
         project = image_config["project"]
         repository = image_config["repository"]
@@ -875,9 +1110,22 @@ def scan_additional_images(
 
         for tag in tags:
             image = f"{REGISTRY_URL}/{project}/{repository}:{tag}"
-            scan_image(
-                secobserve_api_token, image, product_name, tag, upload_sbom=upload_sbom
+            jobs.append(
+                ScanJob(
+                    image,
+                    functools.partial(
+                        scan_image,
+                        secobserve_api_token,
+                        image,
+                        product_name,
+                        tag,
+                        upload_sbom=upload_sbom,
+                    ),
+                    product_name,
+                )
             )
+
+    return jobs
 
 
 def main():
@@ -888,9 +1136,16 @@ def main():
             "or\n"
             "python main.py scan-latest <secobserve_api_token>\n"
             "or\n"
-            "python main.py scan-image <secobserve_api_token> <image> <product_name> <product_version>"
+            "python main.py scan-image <secobserve_api_token> <image> <product_name> <product_version>\n"
+            "\n"
+            f"{_WORKERS_ENV} sets the number of parallel scans (default {_DEFAULT_WORKERS}).\n"
+            f"{_SBOM_CACHE_ENV} sets the SBOM cache directory, an empty value disables it."
         )
         sys.exit(1)
+
+    # Without this the output only shows up when the buffer is flushed, which on
+    # CI means not at all if the job is cancelled.
+    sys.stdout = _JobOutput(sys.stdout)
 
     shutil.rmtree("/tmp/stackable", ignore_errors=True)
     os.makedirs("/tmp/stackable/trivy_tmp", exist_ok=True)
@@ -899,28 +1154,170 @@ def main():
 
     # Dump the arguments to the console, with the API token in argv[2] left out.
     print([sys.argv[0], sys.argv[1], "<token>", *sys.argv[3:]])
+    command = sys.argv[1]
     secobserve_api_token = sys.argv[2]
+    upload_sbom = command == "upload-sbom-release"
+    workers = _get_worker_count()
 
-    if sys.argv[1] == "scan-image":
+    # Scanning without being able to upload is pointless, and every upload would
+    # only fail after running into connection timeouts.
+    if not check_secobserve_reachable():
+        print(f"ERROR: SecObserve at {SECOBSERVE_API_BASE_URL} is not reachable")
+        sys.exit(1)
+
+    jobs: list[ScanJob] = []
+    releases: list[str] = []
+    if command == "scan-image":
         image = sys.argv[3]
-        product_name = sys.argv[4]
-        scan_image(secobserve_api_token, image, product_name, sys.argv[5])
-        sys.exit(0)
-    elif sys.argv[1] == "scan-latest":
+        jobs.append(
+            ScanJob(
+                image,
+                functools.partial(
+                    scan_image, secobserve_api_token, image, sys.argv[4], sys.argv[5]
+                ),
+                sys.argv[4],
+            )
+        )
+    elif command == "scan-latest":
         # Scan the dev release plus the current and previous stable releases.
         # The stable releases are discovered dynamically from the docker-images
         # git tags so the workflow does not need updating on every release.
         releases = [DEV_RELEASE] + get_latest_releases(2)
         print(f"Scanning releases: {releases}")
         for release in releases:
-            scan_release(secobserve_api_token, release)
-        sys.exit(0)
-    elif sys.argv[1] == "upload-sbom-release":
-        release = sys.argv[3]
-        scan_release(secobserve_api_token, release, upload_sbom=True)
+            jobs.extend(collect_release_jobs(secobserve_api_token, release))
     else:
-        release = sys.argv[3]
-        scan_release(secobserve_api_token, release)
+        jobs = collect_release_jobs(
+            secobserve_api_token, sys.argv[3], upload_sbom=upload_sbom
+        )
+
+    if not upload_sbom and not update_scanner_databases():
+        print("ERROR: Could not download the Trivy and Grype databases")
+        sys.exit(1)
+
+    failed = run_jobs(_interleave_products(_deduplicate_jobs(jobs)), workers)
+    if releases:
+        prune_sbom_cache(releases)
+    sys.exit(1 if failed else 0)
+
+
+_WORKERS_ENV = "STACK_SCANNER_WORKERS"
+
+# Most of the time of a scan is spent waiting for the registry, the transparency
+# log and SecObserve, so the scans run in parallel. The number is kept low because
+# every scan ends in an import into SecObserve.
+_DEFAULT_WORKERS = 4
+
+
+def _get_worker_count() -> int:
+    value = os.environ.get(_WORKERS_ENV)
+    if not value:
+        return _DEFAULT_WORKERS
+    try:
+        workers = int(value)
+    except ValueError:
+        workers = 0
+    if workers < 1:
+        print(f"ERROR: {_WORKERS_ENV} must be a positive number, not {value!r}")
+        sys.exit(1)
+    return workers
+
+
+def check_secobserve_reachable(attempts: int = 3, delay: int = 30) -> bool:
+    """Check whether the SecObserve API answers at all.
+
+    Any HTTP response counts, even an error status: only the connection matters.
+    """
+    for attempt in range(1, attempts + 1):
+        request = urllib.request.Request(SECOBSERVE_API_BASE_URL)
+        request.add_header("User-Agent", "stack-scanner")
+        try:
+            with urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT):
+                return True
+        except urllib.error.HTTPError:
+            return True
+        except (urllib.error.URLError, OSError) as error:
+            print(
+                f"SecObserve is not reachable (attempt {attempt} of {attempts}): {error}"
+            )
+        if attempt < attempts:
+            time.sleep(delay)
+    return False
+
+
+def _deduplicate_jobs(jobs: list[ScanJob]) -> list[ScanJob]:
+    """Drop jobs that scan the same target as an earlier one.
+
+    The additional images are collected for every release, and most of their tags
+    are the same for all of them. Scanning a target twice would also upload it
+    twice at the same time.
+    """
+    labels: set[str] = set()
+    unique: list[ScanJob] = []
+    for job in jobs:
+        if job.label in labels:
+            continue
+        labels.add(job.label)
+        unique.append(job)
+    if len(unique) < len(jobs):
+        print(f"Skipping {len(jobs) - len(unique)} job(s) that scan the same target")
+    return unique
+
+
+def _interleave_products(jobs: list[ScanJob]) -> list[ScanJob]:
+    """Order the jobs so that the jobs of a product are spread out.
+
+    SecObserve locks the product for the whole import, so parallel uploads to the
+    same product wait for each other. The releases list the versions of a product
+    next to each other, which would let the workers queue up on one product.
+    """
+    jobs_by_product: dict[str, list[ScanJob]] = {}
+    for job in jobs:
+        jobs_by_product.setdefault(job.product, []).append(job)
+    return [
+        job
+        for jobs_of_round in itertools.zip_longest(*jobs_by_product.values())
+        for job in jobs_of_round
+        if job is not None
+    ]
+
+
+def run_jobs(jobs: list[ScanJob], workers: int) -> list[str]:
+    """Run the jobs in parallel and return the labels of the failed ones."""
+    print(f"Running {len(jobs)} job(s) with {workers} worker(s)")
+    output = sys.stdout if isinstance(sys.stdout, _JobOutput) else None
+    start = time.monotonic()
+
+    def run(job: ScanJob) -> tuple[bool, float]:
+        job_start = time.monotonic()
+        with output.capture() if output else contextlib.nullcontext():
+            print(f"========== {job.label}")
+            try:
+                succeeded = job.run()
+            except Exception:
+                # One broken job must not stop the others.
+                print(f"ERROR: {job.label} failed:\n{traceback.format_exc()}")
+                succeeded = False
+        return succeeded, time.monotonic() - job_start
+
+    failed: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(run, job): job for job in jobs}
+        for done, future in enumerate(concurrent.futures.as_completed(futures), 1):
+            job = futures[future]
+            succeeded, duration = future.result()
+            if not succeeded:
+                failed.append(job.label)
+            print(
+                f"[{done}/{len(jobs)}] {'done' if succeeded else 'FAILED'}: "
+                f"{job.label} ({duration:.0f} s)"
+            )
+
+    minutes = (time.monotonic() - start) / 60
+    print(f"Ran {len(jobs)} job(s) in {minutes:.1f} min, {len(failed)} failed")
+    for label in sorted(failed):
+        print(f"FAILED: {label}")
+    return failed
 
 
 def _load_product_versions() -> dict[str, list[str]]:
@@ -965,10 +1362,37 @@ def _load_product_versions() -> dict[str, list[str]]:
     return json.loads(result.stdout)
 
 
-def scan_release(
+def _image_job(
+    secobserve_api_token: str,
+    image: str,
+    product_name: str,
+    branch_name: str,
+    upload_sbom: Optional[bool] = False,
+    release: str | None = None,
+) -> ScanJob:
+    return ScanJob(
+        image,
+        functools.partial(
+            scan_image,
+            secobserve_api_token,
+            image,
+            product_name,
+            branch_name,
+            upload_sbom,
+            release,
+        ),
+        product_name,
+    )
+
+
+def collect_release_jobs(
     secobserve_api_token: str, release: str, upload_sbom: Optional[bool] = False
-) -> None:
-    """Scan all operator and product images of a single SDP release."""
+) -> list[ScanJob]:
+    """Return the jobs scanning all operator and product images of a single SDP release.
+
+    docker-images is checked out at the release to find its product images, so the
+    releases have to be collected one after the other.
+    """
     checkout = "main" if release == DEV_RELEASE else "tags/" + release
 
     subprocess.run(["git", "fetch", "--all"], cwd="docker-images")
@@ -1001,7 +1425,7 @@ def scan_release(
     # unpublished products are reported a single time per release.
     products: list[tuple[str, str, str]] = []
     for product_name, versions in _load_product_versions().items():
-        if product_name in excluded_products:
+        if _is_excluded(product_name):
             continue
         project = get_image_project(product_name)
         if not repository_exists(project, product_name):
@@ -1010,42 +1434,63 @@ def scan_release(
         products.extend((project, product_name, version) for version in versions)
 
     print(
-        f"Scanning {release}: {len(operators)} operator and "
+        f"Collected {release}: {len(operators)} operator and "
         f"{len(products)} product image(s) per arch"
     )
 
+    # Only the SBOMs of stable releases are cached, see _sbom_cache_dir. Release
+    # candidates are left out, their tags are not known to be immutable.
+    cached_release = release if _STABLE_RELEASE_RE.match(release) else None
+
+    jobs: list[ScanJob] = []
     for arch in ["amd64", "arm64"]:
         for operator_name in operators:
             product_name = f"{operator_name}-operator"
-            scan_image(
-                secobserve_api_token,
-                f"{REGISTRY_URL}/{SDP_PROJECT}/{product_name}:{release}-{arch}",
-                product_name,
-                f"{release}-{arch}",
-                upload_sbom,
+            jobs.append(
+                _image_job(
+                    secobserve_api_token,
+                    f"{REGISTRY_URL}/{SDP_PROJECT}/{product_name}:{release}-{arch}",
+                    product_name,
+                    f"{release}-{arch}",
+                    upload_sbom,
+                    cached_release,
+                )
             )
 
         for project, product_name, version in products:
             product_version = f"{version}-stackable{release}"
-            scan_image(
-                secobserve_api_token,
-                f"{REGISTRY_URL}/{project}/{product_name}:{product_version}-{arch}",
-                product_name,
-                f"{product_version}-{arch}",
-                upload_sbom,
+            jobs.append(
+                _image_job(
+                    secobserve_api_token,
+                    f"{REGISTRY_URL}/{project}/{product_name}:{product_version}-{arch}",
+                    product_name,
+                    f"{product_version}-{arch}",
+                    upload_sbom,
+                    cached_release,
+                )
             )
 
     # Scan additional infrastructure/third-party images using Harbor API tag discovery.
     # This runs once (not per-arch) because tags from Harbor include the arch suffix
     # already or are arch-agnostic manifests.
-    scan_additional_images(secobserve_api_token, release, upload_sbom=upload_sbom)
+    jobs.extend(
+        collect_additional_image_jobs(
+            secobserve_api_token, release, upload_sbom=upload_sbom
+        )
+    )
 
     # Scan the SBOMs published as GitHub release assets (stackablectl, the ODBC
     # drivers). Only run for the dev release to avoid redundant scans when
     # multiple releases are processed in the same workflow run: these projects
     # are versioned independently of the SDP release.
     if release == DEV_RELEASE:
-        scan_github_release_sboms(secobserve_api_token, upload_sbom=upload_sbom)
+        jobs.extend(
+            collect_github_release_sbom_jobs(
+                secobserve_api_token, upload_sbom=upload_sbom
+            )
+        )
+
+    return jobs
 
 
 # CPE vendor and product of the products whose CVEs are often published without a
@@ -1222,6 +1667,9 @@ _CONSTRAINT_RE = re.compile(r"(>=|=>|<=|=<|==|>|<|=)?\s*(v?\d[^\s,]*)")
 _INTERVAL_RE = re.compile(r"^([\[(])\s*([^,\s]*)\s*,\s*([^,\s]*)\s*([\])])$")
 
 _github_advisory_cache: dict[str, list[dict] | None] = {}
+# Held while fetching, so parallel scans don't request the same repository several
+# times, which matters for the rate limit without a GITHUB_TOKEN.
+_github_advisory_lock = threading.Lock()
 
 
 def _parse_version(text: str) -> tuple[int, ...] | None:
@@ -1370,6 +1818,11 @@ def _get_github_advisories(repository: str) -> list[dict] | None:
     A GITHUB_TOKEN environment variable is used if set, without one GitHub allows
     60 requests per hour.
     """
+    with _github_advisory_lock:
+        return _fetch_github_advisories(repository)
+
+
+def _fetch_github_advisories(repository: str) -> list[dict] | None:
     if repository in _github_advisory_cache:
         return _github_advisory_cache[repository]
 
@@ -1388,9 +1841,9 @@ def _get_github_advisories(repository: str) -> list[dict] | None:
             request.add_header("Authorization", f"Bearer {token}")
 
         try:
-            with urllib.request.urlopen(request) as response:
+            with urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT) as response:
                 page_advisories = json.load(response)
-        except (urllib.error.URLError, json.JSONDecodeError) as error:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
             print(f"Failed to fetch the advisories of {repository}: {error}")
             advisories = None
             break
@@ -1559,6 +2012,15 @@ def _write_github_advisory_report(sbom: dict, report_path: str) -> bool:
     if not components:
         return False
 
+    # The other components and the dependency graph of the SBOM are included, so
+    # SecObserve can show the dependency path of the affected components.
+    affected_refs = {component["bom-ref"] for component in components}
+    components += [
+        component
+        for component in sbom.get("components", [])
+        if component.get("bom-ref") and component["bom-ref"] not in affected_refs
+    ]
+
     report = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
@@ -1574,6 +2036,7 @@ def _write_github_advisory_report(sbom: dict, report_path: str) -> bool:
             "component": sbom.get("metadata", {}).get("component", {}),
         },
         "components": components,
+        "dependencies": sbom.get("dependencies", []),
         "vulnerabilities": vulnerabilities,
     }
     with open(report_path, "w") as f:
@@ -1581,15 +2044,133 @@ def _write_github_advisory_report(sbom: dict, report_path: str) -> bool:
     return True
 
 
-def scan_image(
-    secobserve_api_token: str,
-    image: str,
-    product_name: str,
-    branch_name: str,
-    upload_sbom: Optional[bool] = False,
-) -> None:
-    mode = "sbom"
-    upload_advisories = False
+def _split_image(image: str) -> tuple[str, str, str] | None:
+    """Split "oci.stackable.tech/<project>/<repository>:<tag>" into its parts.
+
+    Returns None for images of other registries and for references without a tag.
+    """
+    name = image.removeprefix(f"{REGISTRY_URL}/")
+    if name == image or "@" in name:
+        return None
+    name, separator, tag = name.rpartition(":")
+    project, _, repository = name.partition("/")
+    if not separator or not repository or "/" in tag:
+        return None
+    return project, repository, tag
+
+
+def get_image_digest(image: str) -> str | _NotFound | None:
+    """Return the digest an image tag points to.
+
+    Returns NOT_FOUND if the image is not published, and None if the digest can't
+    be determined, for example because the image is hosted by another registry.
+    """
+    parts = _split_image(image)
+    if parts is None:
+        return None
+    project, repository, tag = parts
+
+    path = (
+        f"/projects/{project}/repositories/{urllib.parse.quote(repository, safe='')}"
+        f"/artifacts/{urllib.parse.quote(tag, safe='')}"
+    )
+    result = harbor_api_request(
+        path,
+        {
+            "with_tag": "false",
+            "with_label": "false",
+            "with_scan_overview": "false",
+            "with_accessory": "false",
+        },
+    )
+    if result is NOT_FOUND:
+        return NOT_FOUND
+    if isinstance(result, dict) and isinstance(result.get("digest"), str):
+        return result["digest"]
+    return None
+
+
+_SBOM_CACHE_ENV = "STACK_SCANNER_SBOM_CACHE"
+
+
+def _sbom_cache_dir() -> str | None:
+    """Return the directory SBOMs are cached in, or None if caching is disabled.
+
+    Only the SBOMs of stable release images are cached, in a directory per release.
+    Their tags are immutable in Harbor, so the SBOM of a tag never changes. The
+    dev images change all the time, so their SBOMs are not worth caching.
+    """
+    configured = os.environ.get(_SBOM_CACHE_ENV)
+    if configured is not None:
+        return configured or None
+    cache_home = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(cache_home, "stack_scanner", "sboms")
+
+
+def _sbom_cache_path(release: str | None, image: str) -> str | None:
+    """Return the path the SBOM of a stable release image is cached at.
+
+    Returns None if the image does not belong to a stable release, or if caching
+    is disabled.
+    """
+    cache_dir = _sbom_cache_dir()
+    if release is None or cache_dir is None:
+        return None
+    file_name = re.sub(r"[^A-Za-z0-9._-]", "_", image)
+    return os.path.join(cache_dir, release, f"{file_name}.json.gz")
+
+
+def _read_cached_sbom(cache_path: str) -> dict | None:
+    try:
+        with gzip.open(cache_path, "rt") as cache_file:
+            sbom = json.load(cache_file)
+    except FileNotFoundError:
+        return None
+    except (OSError, EOFError, ValueError) as error:
+        print(f"WARNING: Ignoring the unreadable cached SBOM {cache_path}: {error}")
+        return None
+
+    print(f"Using the cached SBOM {cache_path}")
+    return sbom
+
+
+def _write_cached_sbom(cache_path: str, sbom: dict) -> None:
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    # Written under a temporary name first, so a reader never sees a partial file.
+    temporary_path = f"{cache_path}.{threading.get_ident()}.tmp"
+    with gzip.open(temporary_path, "wt") as cache_file:
+        json.dump(sbom, cache_file)
+    os.replace(temporary_path, cache_path)
+
+
+def prune_sbom_cache(releases: list[str]) -> None:
+    """Remove the cached SBOMs of every release but the given ones."""
+    cache_dir = _sbom_cache_dir()
+    if cache_dir is None or not os.path.isdir(cache_dir):
+        return
+
+    for entry in os.scandir(cache_dir):
+        if entry.name in releases:
+            continue
+        print(f"Removing the cached SBOMs of {entry.name}, it is not scanned anymore")
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.remove(entry.path)
+
+
+def _get_verified_sbom(image: str, digest: str | None) -> dict | None:
+    """Return the CycloneDX SBOM attested for an image, or None if there is none.
+
+    The image is verified by digest if it is known, so the SBOM belongs to exactly
+    the image the digest was looked up for.
+    """
+    if digest is not None:
+        parts = _split_image(image)
+        if parts is not None:
+            project, repository, _ = parts
+            image = f"{REGISTRY_URL}/{project}/{repository}@{digest}"
+
     extract_sbom_cmd = [
         "cosign",
         "verify-attestation",
@@ -1606,35 +2187,113 @@ def scan_image(
     result = subprocess.run(
         extract_sbom_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
-    if result.returncode == 0:
-        cosign_output = json.loads(result.stdout.decode("utf-8"))
-        payload = base64.b64decode(cosign_output["payload"]).decode("utf-8")
-        sbom = json.loads(payload)["predicate"]
+    if result.returncode != 0:
+        return None
 
-        # Required workaround for Trivy to recognize the OS
-        for component in sbom.get("components", []):
-            if (
-                component.get("type") == "operating-system"
-                and component.get("name") == "rhel"
-            ):
-                component["name"] = "redhat"
+    cosign_output = json.loads(result.stdout.decode("utf-8"))
+    payload = base64.b64decode(cosign_output["payload"]).decode("utf-8")
+    return json.loads(payload)["predicate"]
 
-        if not upload_sbom:
-            upload_advisories = _write_github_advisory_report(
-                sbom, f"/tmp/stackable/{_GITHUB_ADVISORY_REPORT}"
-            )
+
+def _trivy_supports_os(sbom: dict) -> bool:
+    """Check whether Trivy can scan the OS packages listed in an SBOM.
+
+    Trivy can't scan the OS packages of RHEL 10 and later, which UBI 10 is based
+    on: the whole scan fails with "unable to find CPE indices", see
+    https://github.com/aquasecurity/trivy-db/issues/435. Such SBOMs are scanned for
+    the libraries only, and Grype covers the OS packages.
+    """
+    for component in sbom.get("components", []):
+        if component.get("type") != "operating-system" or component.get("name") not in (
+            "redhat",
+            "rhel",
+        ):
+            continue
+        version = _parse_version(component.get("version") or "")
+        if version is not None and version[0] >= 10:
+            return False
+    return True
+
+
+# Scans in image mode pull the image and may download the Trivy Java database,
+# which the other scans don't need. Only a few images have no SBOM, so these
+# scans run one at a time instead of downloading in parallel.
+_IMAGE_MODE_LOCK = threading.Lock()
+
+
+def scan_image(
+    secobserve_api_token: str,
+    image: str,
+    product_name: str,
+    branch_name: str,
+    upload_sbom: Optional[bool] = False,
+    release: str | None = None,
+) -> bool:
+    """Scan an image and upload the results to SecObserve.
+
+    The image is scanned through its SBOM if it has one, and directly otherwise.
+    Returns whether the scans and uploads succeeded. An image that is not
+    published is skipped, which does not count as a failure.
+
+    release is the stable release the image belongs to, if any. The SBOMs of those
+    images are cached, see _sbom_cache_dir. A cached SBOM also saves looking up
+    the digest.
+    """
+    cache_path = _sbom_cache_path(release, image)
+    sbom = _read_cached_sbom(cache_path) if cache_path is not None else None
+
+    if sbom is None:
+        digest = get_image_digest(image)
+        if digest is NOT_FOUND:
+            print(f"WARNING: Skipping {image}: not published to {REGISTRY_URL}")
+            return True
+        sbom = _get_verified_sbom(image, digest if isinstance(digest, str) else None)
+        if sbom is not None and cache_path is not None:
+            _write_cached_sbom(cache_path, sbom)
+
+    if sbom is None and upload_sbom:
+        print("No SBOM found, nothing to upload")
+        return True
+
+    env = _build_base_env(secobserve_api_token, product_name, branch_name)
+
+    if sbom is None:
+        print("No SBOM found, falling back to image mode")
+        env["TARGET"] = image
+        env["TRIVY_SKIP_JAVA_DB_UPDATE"] = "false"
+        with _IMAGE_MODE_LOCK:
+            return _run_combined_scan(env, "image")
+
+    # Required workaround for Trivy to recognize the OS
+    for component in sbom.get("components", []):
+        if (
+            component.get("type") == "operating-system"
+            and component.get("name") == "rhel"
+        ):
+            component["name"] = "redhat"
+
+    trivy_library_only = not _trivy_supports_os(sbom)
+    if trivy_library_only:
+        print(
+            "Trivy can't scan the OS packages of RHEL 10, scanning only the libraries"
+        )
+
+    with _job_directory() as (job_dir, container_job_dir):
+        advisory_report = None
+        if not upload_sbom and _write_github_advisory_report(
+            sbom, f"{job_dir}/{_GITHUB_ADVISORY_REPORT}"
+        ):
+            advisory_report = f"{container_job_dir}/{_GITHUB_ADVISORY_REPORT}"
 
         _add_product_component(sbom, product_name, branch_name)
 
-        with open("/tmp/stackable/bom.json", "w") as f:
+        with open(f"{job_dir}/bom.json", "w") as f:
             json.dump(sbom, f)
-    else:
-        print("No SBOM found, falling back to image mode")
-        mode = "image"  # fallback to image mode if no SBOM is available
 
-    env = _build_base_env(secobserve_api_token, product_name, branch_name)
-    env["TARGET"] = image if mode == "image" else "/tmp/bom.json"
-    _run_combined_scan(env, mode, upload_sbom, upload_advisories)
+        env["TARGET"] = f"{container_job_dir}/bom.json"
+        return _run_combined_scan(
+            env, "sbom", upload_sbom, advisory_report, trivy_library_only
+        )
 
 
 if __name__ == "__main__":
