@@ -50,7 +50,7 @@ jobs:
           path: ~/.cache/stack_scanner/sboms
           key: sboms-${{ github.run_id }}
           restore-keys: sboms-
-      - name: Scan dev plus current and previous release
+      - name: Scan dev plus current and previous release lines
         env:
           # Raises the GitHub API rate limit for fetching repository advisories
           GITHUB_TOKEN: ${{ github.token }}

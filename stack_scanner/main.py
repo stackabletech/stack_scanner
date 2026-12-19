@@ -487,13 +487,14 @@ def get_image_project(image_name: str, docker_images_dir: str = "docker-images")
 def get_latest_releases(
     count: int, docker_images_dir: str = "docker-images"
 ) -> list[str]:
-    """Return the latest patch release of the most recent SDP release lines.
+    """Return the releases to scan of the most recent SDP release lines.
 
     Releases are calendar-versioned git tags (e.g. "26.3.0") in the docker-images
-    repo. A release line is identified by year and month ("26.3"); a patch
-    release ("26.3.1") supersedes the earlier releases of its line, so only the
-    newest patch of each of the last `count` lines is returned. Without this, a
-    patch release would push the previous release line out of the selection.
+    repo. A release line is identified by year and month ("26.3"). Of each of the
+    last `count` lines, the first release ("26.3.0") and the newest patch release
+    ("26.3.1") are returned, because both are deployed: not everyone upgrades to
+    the patch release. The lines are counted, not the releases, so a patch
+    release does not push the previous release line out of the selection.
     Pre-release tags such as "26.3.0-rc1" are ignored. Tags are fetched first so
     the result is not limited to whatever was already checked out locally.
     """
@@ -507,28 +508,29 @@ def get_latest_releases(
         check=True,
     )
 
-    return _latest_patch_per_release_line(result.stdout.split(), count)
+    return _releases_per_release_line(result.stdout.split(), count)
 
 
-def _latest_patch_per_release_line(tags: list[str], count: int) -> list[str]:
-    """Return the newest patch release of each of the last `count` release lines.
+def _releases_per_release_line(tags: list[str], count: int) -> list[str]:
+    """Return the first and the newest release of each of the last `count` release lines.
 
-    E.g. ["26.3.0", "26.7.0", "26.7.1", "26.11.0"] with a count of 2 yields
-    ["26.7.1", "26.11.0"].
+    E.g. ["26.3.0", "26.7.0", "26.7.1", "26.7.2", "26.11.0"] with a count of 2
+    yields ["26.7.0", "26.7.2", "26.11.0"]. A line without a ".0" release only
+    returns its newest one.
     """
-    latest_patches: dict[tuple[int, int], tuple[int, int, int]] = {}
+    patches: dict[tuple[int, int], set[int]] = {}
     for tag in tags:
         if not _STABLE_RELEASE_RE.match(tag):
             continue
         year, month, patch = (int(part) for part in tag.split("."))
-        release_line = (year, month)
-        if (year, month, patch) > latest_patches.get(release_line, (0, 0, -1)):
-            latest_patches[release_line] = (year, month, patch)
+        patches.setdefault((year, month), set()).add(patch)
 
-    release_lines = sorted(latest_patches)[-count:]
-    return [
-        ".".join(str(part) for part in latest_patches[line]) for line in release_lines
-    ]
+    releases = []
+    for year, month in sorted(patches)[-count:]:
+        line_patches = patches[(year, month)]
+        for patch in sorted({0, max(line_patches)} & line_patches):
+            releases.append(f"{year}.{month}.{patch}")
+    return releases
 
 
 def get_latest_github_release(owner: str, repo: str) -> str | None:
@@ -1179,7 +1181,7 @@ def main():
             )
         )
     elif command == "scan-latest":
-        # Scan the dev release plus the current and previous stable releases.
+        # Scan the dev release plus the current and previous stable release lines.
         # The stable releases are discovered dynamically from the docker-images
         # git tags so the workflow does not need updating on every release.
         releases = [DEV_RELEASE] + get_latest_releases(2)
