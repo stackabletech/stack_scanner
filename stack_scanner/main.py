@@ -67,7 +67,7 @@ REGISTRY_URL = "oci.stackable.tech"
 HARBOR_API_BASE = f"https://{REGISTRY_URL}/api/v2.0"
 SDP_PROJECT = "sdp"
 MAX_AGE_DAYS = 180
-SECOBSERVE_API_BASE_URL = "https://secobserve-backend.stackable.tech"
+SECOBSERVE_API_BASE_URL = "https://secobserve-backend.apps.stackable.tech"
 SECOBSERVE_SCANNER_IMAGE = "oci.stackable.tech/stackable/secobserve-scanners:latest"
 DEV_RELEASE = "0.0.0-dev"
 
